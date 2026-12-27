@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from prometheus_fastapi_instrumentator import Instrumentator
 
 from app.config import settings
 from app.database.mongodb import close_mongo_connection, connect_to_mongo
@@ -38,6 +39,8 @@ app.include_router(report.router)
 app.include_router(weather.router)
 app.include_router(history.router)
 app.include_router(schemes.router)
+
+Instrumentator().instrument(app).expose(app)
 
 
 @app.get("/health", tags=["Health"])

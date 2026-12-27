@@ -17,6 +17,7 @@ from app.schemas.phase1 import (
 from app.schemas.phase2 import ImageMetadata
 from app.services.auth.security import get_optional_current_user
 from app.services.history_service import save_diagnosis_record
+from app.services.observability import trace_endpoint
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -422,51 +423,63 @@ async def upload_crop_image(
     kb_crop = _normalize_crop_name(display_crop)
     lang = "te" if language.strip().lower() == "te" else "en"
 
-    try:
-        response = await run_in_threadpool(
-            _run_ai_pipeline,
-            image_bytes,
-            display_crop=display_crop,
-            kb_crop=kb_crop,
-            growth_stage=growth_stage,
-            symptoms=symptoms,
-            lang=lang,
-        )
-    except HTTPException:
-        raise
-    except (ValueError, json.JSONDecodeError) as exc:
-        detail = str(exc)
-        if "GROQ_API_KEY" in detail:
-            logger.error("AI diagnosis unavailable: GROQ_API_KEY is not configured.")
+    with trace_endpoint(
+        "/upload",
+        language=lang,
+        metadata={
+            "crop": kb_crop,
+            "image_size_bytes": len(image_bytes),
+            "content_type": content_type,
+        },
+    ) as trace_ctx:
+        try:
+            response = await run_in_threadpool(
+                _run_ai_pipeline,
+                image_bytes,
+                display_crop=display_crop,
+                kb_crop=kb_crop,
+                growth_stage=growth_stage,
+                symptoms=symptoms,
+                lang=lang,
+            )
+        except HTTPException:
+            raise
+        except (ValueError, json.JSONDecodeError) as exc:
+            detail = str(exc)
+            if "GROQ_API_KEY" in detail:
+                logger.error("AI diagnosis unavailable: GROQ_API_KEY is not configured.")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="AI diagnosis service is not configured (missing GROQ_API_KEY).",
+                ) from exc
+            logger.error(
+                "AI diagnosis returned invalid output for crop='%s' lang='%s' (%s): %s",
+                kb_crop,
+                lang,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="AI diagnosis service is not configured (missing GROQ_API_KEY).",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI image diagnosis returned an invalid response. Please try again.",
             ) from exc
-        logger.error(
-            "AI diagnosis returned invalid output for crop='%s' lang='%s' (%s): %s",
-            kb_crop,
-            lang,
-            type(exc).__name__,
-            exc,
-            exc_info=True,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="AI image diagnosis returned an invalid response. Please try again.",
-        ) from exc
-    except Exception as exc:
-        logger.error(
-            "AI diagnosis failed for crop='%s' lang='%s' (%s): %s",
-            kb_crop,
-            lang,
-            type(exc).__name__,
-            exc,
-            exc_info=True,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="AI image diagnosis failed. Please try again later.",
-        ) from exc
+        except Exception as exc:
+            logger.error(
+                "AI diagnosis failed for crop='%s' lang='%s' (%s): %s",
+                kb_crop,
+                lang,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI image diagnosis failed. Please try again later.",
+            ) from exc
+
+        trace_ctx["metadata"]["image_quality"] = response.image_quality
+        trace_ctx["metadata"]["possible_diseases_count"] = len(response.possible_diseases)
 
     # Auto-save diagnosis metadata to MongoDB history when an authenticated user is present.
     if current_user is not None:
