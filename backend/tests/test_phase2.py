@@ -16,9 +16,17 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.config import settings
 from app.main import app
+from app.schemas.phase1 import (
+    ReportRequest,
+    TechnicalDetails,
+    TreatmentSchedule,
+    TreatmentScheduleOption,
+    UploadResponse,
+)
 from app.schemas.phase2 import ImageMetadata
 from app.services.auth.security import create_access_token
 from app.services.history_service import save_diagnosis_record
+from app.services.report.pdf_service import generate_crop_report_pdf
 
 
 SAMPLE_OPEN_METEO_FORECAST = {
@@ -497,30 +505,197 @@ def test_history_mongodb_unavailable_returns_503():
 # ---------------------------------------------------------------------------
 
 
-def test_schemes_chat_stub_en_and_te(phase2_client):
+def test_schemes_chat_mocked_live_en_and_te(phase2_client):
     client, _ = phase2_client
 
-    res_en = client.post(
-        "/schemes/chat",
-        json={"question": "What is PM-KISAN eligibility?", "language": "en"},
-    )
+    with patch(
+        "app.services.schemes_service._call_groq_schemes",
+        return_value="PM-KISAN gives ₹6,000 per year in 3 installments of ₹2,000.",
+    ) as mock_llm:
+        res_en = client.post(
+            "/schemes/chat",
+            json={"question": "What is PM-KISAN eligibility?", "language": "en"},
+        )
     assert res_en.status_code == 200
     body_en = res_en.json()
-    assert body_en["status"] == "stub"
+    mock_llm.assert_called_once()
+    assert body_en["status"] == "ok"
     assert body_en["language"] == "en"
-    assert body_en["sources"] == []
-    assert body_en["answer"]
+    assert "6,000" in body_en["answer"]
+    assert any("pmkisan.gov.in" in src for src in body_en["sources"])
 
-    res_te = client.post(
-        "/schemes/chat",
-        json={"question": "రైతు భరోసా పథకం వివరాలు ఏమిటి?", "language": "te"},
-    )
+    with patch(
+        "app.services.schemes_service._call_groq_schemes",
+        return_value="అన్నదాత సుఖీభవ / రైతు భరోసా ఆంధ్రప్రదేశ్ రైతులకు పెట్టుబడి మద్దతు అందిస్తుంది.",
+    ):
+        res_te = client.post(
+            "/schemes/chat",
+            json={"question": "రైతు భరోసా పథకం వివరాలు ఏమిటి?", "language": "te"},
+        )
     assert res_te.status_code == 200
     body_te = res_te.json()
-    assert body_te["status"] == "stub"
+    assert body_te["status"] == "ok"
     assert body_te["language"] == "te"
-    assert body_te["sources"] == []
     assert any("\u0c00" <= ch <= "\u0c7f" for ch in body_te["answer"])
+    assert any("annadathasukhibhava.ap.gov.in" in src for src in body_te["sources"])
+
+
+def test_schemes_chat_fallback_when_groq_fails(phase2_client):
+    client, _ = phase2_client
+
+    with patch(
+        "app.services.schemes_service._call_groq_schemes",
+        side_effect=RuntimeError("Groq timeout"),
+    ):
+        res = client.post(
+            "/schemes/chat",
+            json={"question": "Tell me about PMFBY crop insurance", "language": "en"},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "fallback"
+    assert body["language"] == "en"
+    assert "PMFBY" in body["answer"]
+    assert any("pmfby.gov.in" in src for src in body["sources"])
+
+
+def test_upload_auto_saves_history_when_authenticated(phase2_client):
+    client, fake_db = phase2_client
+    user_id, headers = _seed_user(fake_db, "uploader@example.com")
+
+    structured_response = UploadResponse(
+        crop="Tomato",
+        visible_symptoms=["Brown concentric leaf spots"],
+        possible_diseases=["Early blight"],
+        confidence=0.6,
+        image_quality="acceptable",
+        advisory_summary="Preliminary summary.",
+        disclaimer="Consult KVK before spraying.",
+        condition_name="Early blight",
+        confidence_percent=65,
+        confidence_label="Moderate",
+        severity="Moderate",
+        one_line_summary="Likely early blight symptoms on lower tomato leaves.",
+        what_we_see=["Brown concentric leaf spots"],
+        immediate_actions=["Remove severely affected lower leaves"],
+        prevention_steps=["Rotate crops every season"],
+        treatment_schedule=TreatmentSchedule(
+            spray_effective=True,
+            spray_note="Confirm with KVK before applying any fungicide.",
+            options=[
+                TreatmentScheduleOption(
+                    purpose="Prevent spread",
+                    recommended_input="Consult local Agricultural Officer",
+                    duration_and_interval="As advised on label",
+                )
+            ],
+        ),
+        technical_details=TechnicalDetails(
+            growth_stage_note="Watch lower canopy during vegetative stage.",
+            alternative_causes=["Nutrient deficiency"],
+            disclaimer="Preliminary AI assessment, not a lab confirmation.",
+        ),
+    )
+
+    with patch("app.routers.upload._run_ai_pipeline", return_value=structured_response):
+        res = client.post(
+            "/upload",
+            files={"file": ("leaf.png", b"\x89PNG\r\n\x1a\nfake", "image/png")},
+            data={"crop_type": "Tomato", "growth_stage": "vegetative", "language": "en"},
+            headers=headers,
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["condition_name"] == "Early blight"
+    assert body["confidence_percent"] == 65
+    assert body["confidence_label"] == "Moderate"
+    assert body["severity"] == "Moderate"
+    assert body["one_line_summary"] == "Likely early blight symptoms on lower tomato leaves."
+    assert body["treatment_schedule"]["spray_effective"] is True
+    assert len(body["treatment_schedule"]["options"]) == 1
+    assert body["technical_details"]["alternative_causes"] == ["Nutrient deficiency"]
+
+    # Record automatically saved to history for authenticated user
+    hist_res = client.get("/history", headers=headers)
+    assert hist_res.status_code == 200
+    assert hist_res.json()["total"] == 1
+    assert hist_res.json()["items"][0]["user_id"] == user_id
+    assert hist_res.json()["items"][0]["crop_name"] == "Tomato"
+
+    # Upload still succeeds even when MongoDB write fails
+    fake_db.collections["crop_health_history"].should_fail = True
+    with patch("app.routers.upload._run_ai_pipeline", return_value=structured_response):
+        res_db_down = client.post(
+            "/upload",
+            files={"file": ("leaf2.png", b"\x89PNG\r\n\x1a\nfake", "image/png")},
+            data={"crop_type": "Tomato", "language": "en"},
+            headers=headers,
+        )
+    assert res_db_down.status_code == 200
+    fake_db.collections["crop_health_history"].should_fail = False
+
+    # Unauthenticated upload succeeds without saving a history record
+    with patch("app.routers.upload._run_ai_pipeline", return_value=structured_response):
+        res_anon = client.post(
+            "/upload",
+            files={"file": ("anon.png", b"\x89PNG\r\n\x1a\nfake", "image/png")},
+            data={"crop_type": "Tomato", "language": "en"},
+        )
+    assert res_anon.status_code == 200
+    assert len(fake_db.collections["crop_health_history"].docs) == 1
+
+
+def test_structured_schema_backward_compat_and_pdf_table():
+    # Backward compatibility: legacy-only UploadResponse omits all new optional fields
+    legacy = UploadResponse(
+        crop="Rice",
+        visible_symptoms=["yellowing"],
+        possible_diseases=["Blast"],
+        confidence=0.5,
+        image_quality="acceptable",
+        advisory_summary="Legacy summary",
+        disclaimer="Consult KVK",
+    )
+    assert legacy.condition_name is None
+    assert legacy.treatment_schedule is None
+    assert legacy.what_we_see == []
+
+    # Structured ReportRequest with treatment table & Telugu script
+    pdf_bytes = generate_crop_report_pdf(
+        ReportRequest(
+            crop="టమాటా",
+            growth_stage="పుష్పించే దశ",
+            condition_name="ముందస్తు ఎండు తెగులు",
+            confidence_label="Moderate",
+            confidence_percent=65,
+            severity="Moderate",
+            one_line_summary="కింది ఆకులపై మచ్చలు కనిపిస్తున్నాయి.",
+            what_we_see=["గోధుమ రంగు మచ్చలు"],
+            possible_diseases=["ముందస్తు ఎండు తెగులు"],
+            immediate_actions=["ప్రభావిత ఆకులను తొలగించండి"],
+            prevention_steps=["పంట మార్పిడి పాటించండి"],
+            treatment_schedule=TreatmentSchedule(
+                spray_effective=True,
+                spray_note="మందుల వాడకానికి ముందు KVK ను సంప్రదించండి.",
+                options=[
+                    TreatmentScheduleOption(
+                        purpose="వ్యాప్తి నివారణ",
+                        recommended_input="వ్యవసాయ అధికారి సూచన మేరకు",
+                        duration_and_interval="7 రోజులకు ఒకసారి",
+                    )
+                ],
+            ),
+            technical_details=TechnicalDetails(
+                growth_stage_note="పుష్పించే దశలో జాగ్రత్త అవసరం.",
+                alternative_causes=["పోషక లోపం"],
+                disclaimer="ఇది ప్రాథమిక AI అంచనా మాత్రమే.",
+            ),
+            language="te",
+        )
+    )
+    assert pdf_bytes.startswith(b"%PDF")
+    assert len(pdf_bytes) > 1000
 
 
 def test_schemes_chat_invalid_question_returns_422(phase2_client):

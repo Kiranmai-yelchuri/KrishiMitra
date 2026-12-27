@@ -5,11 +5,14 @@ import { ToastProvider } from './components/common/Toast'
 import Navbar from './components/common/Navbar'
 import Sidebar from './components/common/Sidebar'
 import Footer from './components/common/Footer'
+import Landing from './pages/Landing'
 import Login from './pages/Login'
 import Home from './pages/Home'
 import Diagnosis from './pages/Diagnosis'
 import Chatbot from './pages/Chatbot'
 import Reports from './pages/Reports'
+import WeatherPage from './pages/WeatherPage'
+import SchemesPage from './pages/SchemesPage'
 import Profile from './pages/Profile'
 import greenFields from './assets/green-fields.jpg'
 
@@ -52,9 +55,18 @@ export default function App() {
         <ToastProvider>
           <BrowserRouter>
             <Routes>
+              <Route path="/" element={<Landing />} />
               <Route path="/login" element={<Login />} />
               <Route
-                path="/"
+                path="/home"
+                element={
+                  <ProtectedRoute>
+                    <Home />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard"
                 element={
                   <ProtectedRoute>
                     <Home />
@@ -70,7 +82,23 @@ export default function App() {
                 }
               />
               <Route
+                path="/diagnose"
+                element={
+                  <ProtectedRoute>
+                    <Diagnosis />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
                 path="/chatbot"
+                element={
+                  <ProtectedRoute>
+                    <Chatbot />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/chat"
                 element={
                   <ProtectedRoute>
                     <Chatbot />
@@ -82,6 +110,30 @@ export default function App() {
                 element={
                   <ProtectedRoute>
                     <Reports />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/history"
+                element={
+                  <ProtectedRoute>
+                    <Reports />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/weather"
+                element={
+                  <ProtectedRoute>
+                    <WeatherPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/schemes"
+                element={
+                  <ProtectedRoute>
+                    <SchemesPage />
                   </ProtectedRoute>
                 }
               />

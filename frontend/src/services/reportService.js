@@ -1,82 +1,140 @@
-import { apiRequest } from './api'
+import { USER_STORAGE_KEY, apiRequest, getAuthToken } from './api'
 
-const REPORTS_STORAGE_KEY = 'krishimitra_reports'
+const INITIAL_REPORTS = []
 
-const INITIAL_REPORTS = [
-  {
-    id: 'KM-2026-1042',
-    cropName: 'Rice',
-    date: '2026-12-18',
-    issue: 'Leaf Blast (Magnaporthe oryzae)',
-    confidence: 86,
-    severity: 'Moderate',
-    summary:
-      'Spindle-shaped lesions with grayish centers and dark brown borders detected on lower foliage.',
-    visible_symptoms: ['Spindle-shaped lesions', 'Grayish leaf centers', 'Dark brown borders'],
-    possible_diseases: ['Leaf Blast (Magnaporthe oryzae)'],
-    preventive_advice:
-      'Avoid excess nitrogen fertilizer for 10–14 days, maintain proper drainage, and consult your local agricultural officer.',
-    sources: [],
-  },
-  {
-    id: 'KM-2026-1038',
-    cropName: 'Chili',
-    date: '2026-12-14',
-    issue: 'Chili Leaf Curl Virus (Suspected)',
-    confidence: 78,
-    severity: 'High',
-    summary:
-      'Upward curling and puckering of young leaves consistent with possible vector-borne viral stress.',
-    visible_symptoms: ['Upward leaf curling', 'Leaf puckering'],
-    possible_diseases: ['Chili Leaf Curl Virus (Suspected)'],
-    preventive_advice:
-      'Install yellow and blue sticky traps (10–12 per acre) and seek advice from your nearest KVK.',
-    sources: [],
-  },
-  {
-    id: 'KM-2026-1029',
-    cropName: 'Tomato',
-    date: '2026-12-09',
-    issue: 'Early Blight (Alternaria solani)',
-    confidence: 82,
-    severity: 'Moderate',
-    summary:
-      'Concentric ring spots observed on older lower leaves with surrounding yellowing.',
-    visible_symptoms: ['Concentric ring spots', 'Lower leaf yellowing'],
-    possible_diseases: ['Early Blight (Alternaria solani)'],
-    preventive_advice:
-      'Prune severely affected lower leaves, water at the base, and check with an agronomist on protective sprays.',
-    sources: [],
-  },
-]
-
-function loadReports() {
+function getActiveUserId() {
   try {
-    const raw = localStorage.getItem(REPORTS_STORAGE_KEY)
+    const raw = localStorage.getItem(USER_STORAGE_KEY)
+    if (!raw) return 'guest'
+    const user = JSON.parse(raw)
+    if (user?.isGuest || !user?.id) return 'guest'
+    return String(user.id)
+  } catch {
+    return 'guest'
+  }
+}
+
+function getReportsStorageKey(userId) {
+  return `krishimitra_reports_${userId || getActiveUserId() || 'guest'}`
+}
+
+function formatDate(isoOrDate) {
+  if (!isoOrDate) return new Date().toISOString().split('T')[0]
+  const raw = String(isoOrDate)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return raw
+  return d.toISOString().split('T')[0]
+}
+
+function mapHistoryItemToReport(item) {
+  const diseases = Array.isArray(item?.possible_diseases)
+    ? item.possible_diseases.filter(Boolean).map(String)
+    : []
+  const symptoms = Array.isArray(item?.visible_symptoms)
+    ? item.visible_symptoms.filter(Boolean).map(String)
+    : []
+  const primaryDisease = diseases[0] || item?.issue || item?.condition || '—'
+  const advisory = item?.advisory_summary || item?.summary || ''
+
+  return {
+    id: item?.record_id || item?.id || `KM-${Date.now()}`,
+    record_id: item?.record_id || item?.id || '',
+    cropName: item?.crop_name || item?.cropName || item?.crop || 'Crop',
+    growthStage: item?.growth_stage || item?.growthStage || '',
+    date: formatDate(item?.created_at || item?.date),
+    issue: primaryDisease,
+    confidence: typeof item?.confidence === 'number' ? item.confidence : 0,
+    imageQuality: item?.image_quality || item?.image_metadata?.quality || '',
+    imageMetadata: item?.image_metadata || null,
+    thumbnail: item?.thumbnail || '', // Raw image bytes are not stored in MongoDB
+    summary: advisory,
+    visible_symptoms: symptoms,
+    possible_diseases: diseases.length > 0 ? diseases : [primaryDisease].filter(Boolean),
+    preventive_advice: advisory,
+    sources: Array.isArray(item?.sources) ? item.sources : [],
+    language: item?.language || 'en',
+  }
+}
+
+function loadReports(userId) {
+  try {
+    const raw = localStorage.getItem(getReportsStorageKey(userId))
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+      if (Array.isArray(parsed)) return parsed
     }
   } catch {
-    // Fallback to initial data
+    // Fallback to empty list on invalid storage
   }
   return INITIAL_REPORTS
 }
 
-function saveReports(list) {
+function saveReports(list, userId) {
   try {
-    localStorage.setItem(REPORTS_STORAGE_KEY, JSON.stringify(list))
+    localStorage.setItem(getReportsStorageKey(userId), JSON.stringify(list))
   } catch {
     // Ignore storage errors
   }
 }
 
-export async function fetchReports() {
-  return loadReports()
+/**
+ * Fetches a single history record by ID: GET /history/{record_id} (authenticated).
+ */
+export async function getHistoryRecordById(recordId) {
+  const data = await apiRequest(`/history/${encodeURIComponent(recordId)}`, {
+    method: 'GET',
+    auth: true,
+  })
+  return mapHistoryItemToReport(data)
 }
 
-export function addReportFromDiagnosis(diagnosis) {
-  const existing = loadReports()
+/**
+ * Authenticated fetcher for GET /history?limit=20&skip=0.
+ * Falls back to user-scoped localStorage for guests or when offline.
+ */
+export async function getUserReports(userId, { limit = 20, skip = 0 } = {}) {
+  const token = getAuthToken()
+  if (!token) {
+    return loadReports(userId)
+  }
+
+  try {
+    const params = new URLSearchParams({
+      limit: String(limit),
+      skip: String(skip),
+    })
+    const data = await apiRequest(`/history?${params.toString()}`, {
+      method: 'GET',
+      auth: true,
+    })
+    const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : []
+    const mapped = items.map(mapHistoryItemToReport)
+    saveReports(mapped, userId)
+    return mapped
+  } catch (err) {
+    if (err?.status === 401) {
+      const authErr = new Error('Please sign in again to view your saved history.')
+      authErr.status = 401
+      throw authErr
+    }
+    if (err?.status === 503) {
+      const dbErr = new Error('History database is temporarily unavailable. Showing cached reports.')
+      dbErr.status = 503
+      dbErr.fallbackItems = loadReports(userId)
+      throw dbErr
+    }
+    // Graceful fallback to local cached reports on unexpected network error
+    return loadReports(userId)
+  }
+}
+
+export async function fetchReports(userId) {
+  return getUserReports(userId)
+}
+
+export function addReportFromDiagnosis(diagnosis, userId) {
+  const existing = loadReports(userId)
   const cropName = diagnosis.crop || diagnosis.cropType || 'Crop'
   const newReport = {
     id: diagnosis.id,
@@ -85,15 +143,18 @@ export function addReportFromDiagnosis(diagnosis) {
     date: diagnosis.date,
     issue: diagnosis.condition,
     confidence: diagnosis.confidence,
+    imageQuality: diagnosis.imageQuality || '',
+    thumbnail: diagnosis.thumbnail || '',
     summary: diagnosis.advisorySummary || diagnosis.summary || '',
     visible_symptoms: diagnosis.visibleSymptoms || [],
     possible_diseases: diagnosis.possibleDiseases || [diagnosis.condition].filter(Boolean),
-    preventive_advice: diagnosis.advisorySummary || diagnosis.summary || '',
+    preventive_advice:
+      diagnosis.preventiveAdvice || diagnosis.advisorySummary || diagnosis.summary || '',
     sources: diagnosis.sources || [],
     language: diagnosis.language || 'en',
   }
   const updated = [newReport, ...existing.filter((r) => r.id !== newReport.id)]
-  saveReports(updated)
+  saveReports(updated, userId)
   return newReport
 }
 
@@ -121,7 +182,7 @@ export async function downloadReportPDF(report, fallbackLanguage = 'en') {
         report.summary
     ),
     sources: normalizeStringArray(report.sources),
-    language: report.language || fallbackLanguage,
+    language: fallbackLanguage || report.language || 'en',
   }
 
   const blob = await apiRequest('/report', {
