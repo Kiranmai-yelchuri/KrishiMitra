@@ -3,12 +3,20 @@ import logging
 import re
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 
-from app.schemas.phase1 import UploadResponse
+from app.schemas.phase1 import (
+    TechnicalDetails,
+    TreatmentSchedule,
+    TreatmentScheduleOption,
+    UploadResponse,
+)
+from app.schemas.phase2 import ImageMetadata
+from app.services.auth.security import get_optional_current_user
+from app.services.history_service import save_diagnosis_record
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -306,6 +314,57 @@ def _run_ai_pipeline(
         )
     )
 
+    raw_schedule = getattr(multimodal_output, "treatment_schedule", None)
+    treatment_schedule = (
+        TreatmentSchedule(
+            spray_effective=bool(getattr(raw_schedule, "spray_effective", False)),
+            spray_note=str(getattr(raw_schedule, "spray_note", "") or ""),
+            options=[
+                TreatmentScheduleOption(
+                    purpose=str(getattr(opt, "purpose", "") or ""),
+                    recommended_input=str(getattr(opt, "recommended_input", "") or ""),
+                    duration_and_interval=str(getattr(opt, "duration_and_interval", "") or ""),
+                )
+                for opt in (getattr(raw_schedule, "options", None) or [])
+            ],
+        )
+        if raw_schedule is not None
+        else None
+    )
+
+    raw_tech = getattr(multimodal_output, "technical_details", None)
+    technical_details = (
+        TechnicalDetails(
+            growth_stage_note=str(
+                getattr(raw_tech, "growth_stage_note", "") or multimodal_output.growth_stage_notes or ""
+            ),
+            alternative_causes=list(
+                getattr(raw_tech, "alternative_causes", None)
+                or multimodal_output.alternative_explanations
+                or []
+            ),
+            disclaimer=str(getattr(raw_tech, "disclaimer", "") or disclaimer),
+        )
+        if raw_tech is not None
+        else TechnicalDetails(
+            growth_stage_note=multimodal_output.growth_stage_notes or "",
+            alternative_causes=list(multimodal_output.alternative_explanations or []),
+            disclaimer=disclaimer,
+        )
+    )
+
+    condition_name = (
+        str(getattr(multimodal_output, "condition_name", "") or "").strip()
+        or (possible_diseases[0] if possible_diseases else None)
+    )
+    what_we_see = list(getattr(multimodal_output, "what_we_see", None) or visible_symptoms)
+    immediate_actions = list(getattr(multimodal_output, "immediate_actions", None) or [])
+    prevention_steps = list(getattr(multimodal_output, "prevention_steps", None) or [])
+    one_line_summary = str(getattr(multimodal_output, "one_line_summary", "") or "").strip() or None
+    confidence_percent = getattr(multimodal_output, "confidence_percent", None)
+    confidence_label = str(getattr(multimodal_output, "confidence_label", "") or "").strip() or None
+    severity = str(getattr(multimodal_output, "severity", "") or "").strip() or None
+
     return UploadResponse(
         crop=multimodal_output.crop or display_crop,
         visible_symptoms=visible_symptoms,
@@ -314,6 +373,16 @@ def _run_ai_pipeline(
         image_quality=multimodal_output.image_quality.lower(),
         advisory_summary=advisory_summary,
         disclaimer=disclaimer,
+        condition_name=condition_name,
+        confidence_percent=confidence_percent,
+        confidence_label=confidence_label,
+        severity=severity,
+        one_line_summary=one_line_summary,
+        what_we_see=what_we_see,
+        immediate_actions=immediate_actions,
+        prevention_steps=prevention_steps,
+        treatment_schedule=treatment_schedule,
+        technical_details=technical_details,
     )
 
 
@@ -324,6 +393,7 @@ async def upload_crop_image(
     growth_stage: Optional[str] = Form(default=None),
     symptoms: Optional[str] = Form(default=None),
     language: str = Form(default="en"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_current_user),
 ) -> UploadResponse:
     """Accept a crop image and metadata, then run the `ai_service` multimodal pipeline."""
     filename = file.filename or ""
@@ -353,7 +423,7 @@ async def upload_crop_image(
     lang = "te" if language.strip().lower() == "te" else "en"
 
     try:
-        return await run_in_threadpool(
+        response = await run_in_threadpool(
             _run_ai_pipeline,
             image_bytes,
             display_crop=display_crop,
@@ -397,3 +467,25 @@ async def upload_crop_image(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI image diagnosis failed. Please try again later.",
         ) from exc
+
+    # Auto-save diagnosis metadata to MongoDB history when an authenticated user is present.
+    if current_user is not None:
+        try:
+            await save_diagnosis_record(
+                user_id=str(current_user["_id"]),
+                crop_name=response.crop,
+                growth_stage=growth_stage.strip() if growth_stage and growth_stage.strip() else None,
+                visible_symptoms=response.visible_symptoms,
+                possible_diseases=response.possible_diseases,
+                advisory_summary=response.advisory_summary,
+                image_metadata=ImageMetadata(
+                    filename=filename or None,
+                    size_bytes=len(image_bytes),
+                    content_type=content_type or None,
+                ),
+                language=lang,
+            )
+        except Exception as exc:
+            logger.warning("Skipping history auto-save after upload due to error: %s", exc)
+
+    return response
