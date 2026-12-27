@@ -26,6 +26,7 @@ from app.schemas.phase1 import (
 from app.schemas.phase2 import ImageMetadata
 from app.services.auth.security import create_access_token
 from app.services.history_service import save_diagnosis_record
+from app.services.observability import reset_observability_client, trace_endpoint
 from app.services.report.pdf_service import generate_crop_report_pdf
 
 
@@ -734,5 +735,53 @@ def test_docs_and_no_duplicate_routes():
                 ("/history", "GET"),
                 ("/history/{record_id}", "GET"),
                 ("/schemes/chat", "POST"),
+                ("/metrics", "GET"),
             ):
                 assert expected in seen_ops, f"Missing expected route: {expected}"
+
+
+# ---------------------------------------------------------------------------
+# Observability: Prometheus /metrics & Langfuse Tracing Helper
+# ---------------------------------------------------------------------------
+
+
+def test_prometheus_metrics_endpoint(phase2_client):
+    client, _ = phase2_client
+    # Trigger at least one request so HTTP metrics are recorded.
+    assert client.get("/health").status_code == 200
+
+    res = client.get("/metrics")
+    assert res.status_code == 200
+    assert "text/plain" in res.headers["content-type"]
+    text = res.text
+    assert "http_requests_total" in text or "http_request_duration" in text
+
+
+def test_langfuse_helper_is_safe_noop_when_keys_unset(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "LANGFUSE_PUBLIC_KEY", "")
+    monkeypatch.setattr(settings, "LANGFUSE_SECRET_KEY", "")
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    reset_observability_client()
+
+    with trace_endpoint(
+        "/chat",
+        language="te",
+        metadata={"crop": "tomato", "authorization": "Bearer secret", "image_bytes": b"raw"},
+    ) as ctx:
+        assert ctx["endpoint"] == "/chat"
+        assert ctx["language"] == "te"
+        assert "authorization" not in ctx["metadata"]
+        assert "image_bytes" not in ctx["metadata"]
+        assert ctx["metadata"]["crop"] == "tomato"
+
+    assert ctx["status"] == "ok"
+    assert ctx["latency_ms"] >= 0.0
+
+    # Exceptions still propagate cleanly while status/error are recorded
+    with pytest.raises(ValueError, match="boom"):
+        with trace_endpoint("/upload", language="en") as err_ctx:
+            raise ValueError("boom")
+    assert err_ctx["status"] == "error"
+    assert err_ctx["error"] == "ValueError"
+    assert err_ctx["latency_ms"] >= 0.0

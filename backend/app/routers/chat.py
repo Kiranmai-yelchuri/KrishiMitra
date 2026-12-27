@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, status
 from fastapi.concurrency import run_in_threadpool
 
 from app.schemas.phase1 import ChatRequest, ChatResponse
+from app.services.observability import trace_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -95,26 +96,32 @@ def _run_rag_advisory(request: ChatRequest) -> ChatResponse:
 @router.post("/chat", response_model=ChatResponse)
 async def chat_advisory(request: ChatRequest) -> ChatResponse:
     """Answer a farmer's advisory question using the grounded `ai_service` RAG pipeline."""
-    try:
-        return await run_in_threadpool(_run_rag_advisory, request)
-    except HTTPException:
-        raise
-    except (ValueError, json.JSONDecodeError) as exc:
-        detail = str(exc)
-        if "GROQ_API_KEY" in detail:
-            logger.error("RAG advisory unavailable: GROQ_API_KEY is not configured.")
+    lang = "te" if request.language.strip().lower() == "te" else "en"
+    crop = _normalize_crop_name(request.crop)
+    with trace_endpoint("/chat", language=lang, metadata={"crop": crop}) as trace_ctx:
+        try:
+            response = await run_in_threadpool(_run_rag_advisory, request)
+        except HTTPException:
+            raise
+        except (ValueError, json.JSONDecodeError) as exc:
+            detail = str(exc)
+            if "GROQ_API_KEY" in detail:
+                logger.error("RAG advisory unavailable: GROQ_API_KEY is not configured.")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="RAG advisory service is not configured (missing GROQ_API_KEY).",
+                ) from exc
+            logger.warning("RAG advisory returned invalid output: %s", exc)
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="RAG advisory service is not configured (missing GROQ_API_KEY).",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI advisory service returned an invalid response. Please try again.",
             ) from exc
-        logger.warning("RAG advisory returned invalid output: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="AI advisory service returned an invalid response. Please try again.",
-        ) from exc
-    except Exception as exc:
-        logger.exception("RAG advisory failed: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="AI advisory service failed. Please try again later.",
-        ) from exc
+        except Exception as exc:
+            logger.exception("RAG advisory failed: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI advisory service failed. Please try again later.",
+            ) from exc
+
+        trace_ctx["metadata"]["sources_count"] = len(response.sources)
+        return response
